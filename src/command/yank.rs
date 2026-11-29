@@ -26,7 +26,7 @@ pub fn run(app: &mut App, args: &[String]) -> bool {
         }
     };
 
-    let path_str = path.to_string_lossy();
+    let path_str = quote_if_contains_space(&path.to_string_lossy());
     match copy_to_clipboard(&path_str) {
         Ok(()) => {
             app.status_message = format!("yanked: {}", path_str);
@@ -36,6 +36,14 @@ pub fn run(app: &mut App, args: &[String]) -> bool {
         }
     }
     false
+}
+
+fn quote_if_contains_space(path: &str) -> String {
+    if path.contains(' ') {
+        format!("\"{}\"", path)
+    } else {
+        path.to_string()
+    }
 }
 
 fn copy_to_clipboard(text: &str) -> Result<(), &'static str> {
@@ -167,6 +175,22 @@ mod tests {
 
         assert!(!quit);
         assert_eq!(app.status_message, "yank: too many arguments");
+    }
+
+    #[test]
+    fn quote_wraps_path_with_space() {
+        assert_eq!(
+            quote_if_contains_space("/Users/me/My Documents/report.txt"),
+            "\"/Users/me/My Documents/report.txt\""
+        );
+    }
+
+    #[test]
+    fn quote_leaves_path_without_space_unchanged() {
+        assert_eq!(
+            quote_if_contains_space("/Users/me/Documents/report.txt"),
+            "/Users/me/Documents/report.txt"
+        );
     }
 
     #[test]
