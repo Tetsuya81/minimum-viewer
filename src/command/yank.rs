@@ -1,4 +1,5 @@
 use std::io::Write;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::app::App;
@@ -17,16 +18,22 @@ pub fn run(app: &mut App, args: &[String]) -> bool {
         };
         entry.path
     } else {
-        match resolve_path(&app.current_dir, &args[0]) {
-            Ok(p) => p,
+        let resolved = match resolve_path(&app.current_dir, &args[0]) {
+            Ok(p) => normalize_lexically(&p),
             Err(err) => {
                 app.status_message = format!("yank: {}", err);
                 return false;
             }
+        };
+        if std::fs::symlink_metadata(&resolved).is_err() {
+            app.status_message =
+                format!("yank: no such file or directory: {}", args[0].trim());
+            return false;
         }
+        resolved
     };
 
-    let path_str = path.to_string_lossy();
+    let path_str = shell_escape_path(&path);
     match copy_to_clipboard(&path_str) {
         Ok(()) => {
             app.status_message = format!("yanked: {}", path_str);
@@ -36,6 +43,74 @@ pub fn run(app: &mut App, args: &[String]) -> bool {
         }
     }
     false
+}
+
+/// Removes `.` and resolves `..` without touching the filesystem,
+/// so symlinks stay as the user typed them.
+fn normalize_lexically(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() && !out.has_root() {
+                    out.push(component);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Escapes a path so it pastes into a POSIX shell (bash/zsh) as one word.
+/// Shell special characters get a backslash; control characters and bytes
+/// that are not valid UTF-8 use `$'\xNN'` quoting.
+fn shell_escape_path(path: &Path) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        shell_escape_bytes(path.as_os_str().as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        shell_escape_bytes(path.to_string_lossy().as_bytes())
+    }
+}
+
+fn shell_escape_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            match c {
+                '\n' => out.push_str("$'\\n'"),
+                '\t' => out.push_str("$'\\t'"),
+                c if c.is_control() => {
+                    let mut buf = [0u8; 4];
+                    for b in c.encode_utf8(&mut buf).bytes() {
+                        out.push_str(&format!("$'\\x{:02x}'", b));
+                    }
+                }
+                c if is_shell_special(c) => {
+                    out.push('\\');
+                    out.push(c);
+                }
+                c => out.push(c),
+            }
+        }
+        for b in chunk.invalid() {
+            out.push_str(&format!("$'\\x{:02x}'", b));
+        }
+    }
+    out
+}
+
+fn is_shell_special(c: char) -> bool {
+    matches!(
+        c,
+        ' ' | '\'' | '"' | '`' | '$' | '\\' | '!' | '&' | ';' | '|' | '<' | '>' | '(' | ')'
+            | '[' | ']' | '{' | '}' | '*' | '?' | '#' | '~' | '^'
+    )
 }
 
 fn copy_to_clipboard(text: &str) -> Result<(), &'static str> {
@@ -167,6 +242,69 @@ mod tests {
 
         assert!(!quit);
         assert_eq!(app.status_message, "yank: too many arguments");
+    }
+
+    fn esc(s: &str) -> String {
+        shell_escape_path(Path::new(s))
+    }
+
+    #[test]
+    fn escape_leaves_plain_path_unchanged() {
+        assert_eq!(esc("/Users/me/Documents/report.txt"), "/Users/me/Documents/report.txt");
+        assert_eq!(esc("/tmp/日本語-file_1.2+x@y,z=w%"), "/tmp/日本語-file_1.2+x@y,z=w%");
+    }
+
+    #[test]
+    fn escape_backslashes_spaces() {
+        assert_eq!(
+            esc("/Users/me/My Documents/report.txt"),
+            "/Users/me/My\\ Documents/report.txt"
+        );
+    }
+
+    #[test]
+    fn escape_backslashes_shell_special_chars() {
+        assert_eq!(esc("/tmp/a'b\"c$d`e"), "/tmp/a\\'b\\\"c\\$d\\`e");
+        assert_eq!(esc("/tmp/x (1)&y;z|w"), "/tmp/x\\ \\(1\\)\\&y\\;z\\|w");
+        assert_eq!(esc("/tmp/*?[a]{b}!#~^<>\\"), "/tmp/\\*\\?\\[a\\]\\{b\\}\\!\\#\\~\\^\\<\\>\\\\");
+    }
+
+    #[test]
+    fn escape_uses_ansi_c_quoting_for_control_chars() {
+        assert_eq!(esc("/tmp/a\nb\tc"), "/tmp/a$'\\n'b$'\\t'c");
+        assert_eq!(esc("/tmp/a\x07b"), "/tmp/a$'\\x07'b");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn escape_keeps_non_utf8_bytes() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let path = Path::new(OsStr::from_bytes(b"/tmp/caf\xe9 x"));
+        assert_eq!(shell_escape_path(path), "/tmp/caf$'\\xe9'\\ x");
+    }
+
+    #[test]
+    fn normalize_resolves_dot_and_dotdot() {
+        assert_eq!(
+            normalize_lexically(Path::new("/a/b/./../c/./d")),
+            PathBuf::from("/a/c/d")
+        );
+        assert_eq!(normalize_lexically(Path::new("/../a")), PathBuf::from("/a"));
+    }
+
+    #[test]
+    fn yank_rejects_missing_path_argument() {
+        let mut app = App::new();
+        app.current_dir = std::env::temp_dir();
+
+        let quit = run(&mut app, &["definitely-missing-yank-target-xyz".to_string()]);
+
+        assert!(!quit);
+        assert_eq!(
+            app.status_message,
+            "yank: no such file or directory: definitely-missing-yank-target-xyz"
+        );
     }
 
     #[test]
