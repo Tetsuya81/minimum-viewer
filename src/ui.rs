@@ -1,4 +1,4 @@
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols;
@@ -44,7 +44,26 @@ fn truncate_to_width(s: &str, width: u16) -> String {
     format!("{}…", head)
 }
 
-pub fn draw(frame: &mut Frame, app: &mut App) {
+/// Screen position of the selected row's first cell inside a bordered list.
+/// None when the bordered list has no interior to point at.
+fn selected_row_position(list_area: Rect, selected: usize, offset: usize) -> Option<Position> {
+    if list_area.width < 3 || list_area.height < 3 {
+        return None;
+    }
+    let row = selected.saturating_sub(offset) as u16;
+    let max_y = list_area.bottom() - 2;
+    Some(Position::new(
+        list_area.x + 1,
+        (list_area.y + 1).saturating_add(row).min(max_y),
+    ))
+}
+
+/// Draws the UI. Returns where to park the hidden cursor when no visible cursor
+/// is set: terminals such as Rex on iOS do not shrink the PTY when the software
+/// keyboard appears but pan the view to keep the cursor in sight, so parking it
+/// on the selected row (or the filter input) keeps it visible instead of the
+/// screen bottom.
+pub fn draw(frame: &mut Frame, app: &mut App) -> Option<Position> {
     let area = frame.area();
     let width = area.width;
 
@@ -205,6 +224,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         app.selected_index
     }));
     frame.render_stateful_widget(list, chunks[1], &mut list_state);
+    let mut hidden_cursor_anchor = if app.mode == Mode::Browse {
+        selected_row_position(chunks[1], app.selected_index, list_state.offset())
+    } else {
+        None
+    };
 
     if app.mode == Mode::Command {
         let cand_block = Block::default()
@@ -288,10 +312,17 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             .borders(Borders::ALL)
             .border_set(symbols::border::ROUNDED)
             .border_style(Style::default().fg(Color::Yellow));
+        let filter_width = u16::try_from(Line::from(filter_line.as_str()).width()).unwrap_or(u16::MAX);
         let filter_para = Paragraph::new(filter_line)
             .block(filter_block)
             .style(Style::default().fg(Color::Yellow));
         frame.render_widget(filter_para, chunks[2]);
+
+        let input = chunks[2];
+        if input.width >= 3 && input.height >= 3 {
+            let end_x = (input.x + 1).saturating_add(filter_width);
+            hidden_cursor_anchor = Some(Position::new(end_x.min(input.right() - 2), input.y + 1));
+        }
     } else if app.mode == Mode::Create {
         let status = if !app.status_message.is_empty() {
             format!("{}\n\nEnter: create  Esc: cancel", app.status_message)
@@ -405,6 +436,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             .wrap(Wrap { trim: false });
         frame.render_widget(para, popup_area);
     }
+
+    if app.show_shell_popup || app.show_delete_confirm {
+        return None;
+    }
+    hidden_cursor_anchor
 }
 
 fn human_size(n: u64) -> String {
@@ -657,6 +693,25 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn selected_row_position_accounts_for_border_and_scroll_offset() {
+        let list_area = Rect::new(0, 3, 40, 20);
+        assert_eq!(selected_row_position(list_area, 0, 0), Some(Position::new(1, 4)));
+        assert_eq!(selected_row_position(list_area, 30, 25), Some(Position::new(1, 9)));
+    }
+
+    #[test]
+    fn selected_row_position_stays_inside_list() {
+        let list_area = Rect::new(0, 3, 40, 5);
+        assert_eq!(selected_row_position(list_area, 99, 0), Some(Position::new(1, 6)));
+    }
+
+    #[test]
+    fn selected_row_position_skips_list_without_interior() {
+        assert_eq!(selected_row_position(Rect::new(0, 0, 1, 10), 0, 0), None);
+        assert_eq!(selected_row_position(Rect::new(0, 0, 10, 2), 0, 0), None);
+    }
 
     #[test]
     fn unix_epoch_formats_as_expected() {

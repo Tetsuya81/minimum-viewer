@@ -4,7 +4,7 @@ mod config;
 mod debug_log;
 mod ui;
 
-use std::io::{self, stdout, Stdout};
+use std::io::{self, stdout, Stdout, Write};
 use std::path::Path;
 use std::time::Duration;
 use std::{fs, io::ErrorKind};
@@ -55,7 +55,12 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> 
             terminal.clear()?;
         }
         app.ensure_selected_owner_group_resolved();
-        terminal.draw(|f| draw(f, &mut *app))?;
+        let mut hidden_cursor_anchor = None;
+        terminal.draw(|f| hidden_cursor_anchor = draw(f, &mut *app))?;
+        if let Some(anchor) = hidden_cursor_anchor {
+            terminal.set_cursor_position(anchor)?;
+            terminal.backend_mut().flush()?;
+        }
 
         if event::poll(Duration::from_millis(100))? {
             match event::read()? {
