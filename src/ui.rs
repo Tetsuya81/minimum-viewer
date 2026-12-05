@@ -1,4 +1,4 @@
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols;
@@ -44,7 +44,21 @@ fn truncate_to_width(s: &str, width: u16) -> String {
     format!("{}…", head)
 }
 
-pub fn draw(frame: &mut Frame, app: &mut App) {
+/// Screen position of the selected row's first cell inside a bordered list.
+fn selected_row_position(list_area: Rect, selected: usize, offset: usize) -> Position {
+    let row = selected.saturating_sub(offset) as u16;
+    let max_y = list_area.bottom().saturating_sub(2).max(list_area.y);
+    Position::new(
+        list_area.x.saturating_add(1),
+        list_area.y.saturating_add(1).saturating_add(row).min(max_y),
+    )
+}
+
+/// Draws the UI. Returns where to park the hidden cursor when no visible cursor
+/// is set: terminals such as Rex on iOS do not shrink the PTY when the software
+/// keyboard appears but pan the view to keep the cursor in sight, so parking it
+/// on the selected row keeps the selection visible instead of the screen bottom.
+pub fn draw(frame: &mut Frame, app: &mut App) -> Option<Position> {
     let area = frame.area();
     let width = area.width;
 
@@ -205,6 +219,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         app.selected_index
     }));
     frame.render_stateful_widget(list, chunks[1], &mut list_state);
+    let hidden_cursor_anchor = (matches!(app.mode, Mode::Browse | Mode::Filter)
+        && !app.show_shell_popup
+        && !app.show_delete_confirm)
+        .then(|| selected_row_position(chunks[1], app.selected_index, list_state.offset()));
 
     if app.mode == Mode::Command {
         let cand_block = Block::default()
@@ -405,6 +423,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             .wrap(Wrap { trim: false });
         frame.render_widget(para, popup_area);
     }
+
+    hidden_cursor_anchor
 }
 
 fn human_size(n: u64) -> String {
@@ -657,6 +677,19 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn selected_row_position_accounts_for_border_and_scroll_offset() {
+        let list_area = Rect::new(0, 3, 40, 20);
+        assert_eq!(selected_row_position(list_area, 0, 0), Position::new(1, 4));
+        assert_eq!(selected_row_position(list_area, 30, 25), Position::new(1, 9));
+    }
+
+    #[test]
+    fn selected_row_position_stays_inside_list() {
+        let list_area = Rect::new(0, 3, 40, 5);
+        assert_eq!(selected_row_position(list_area, 99, 0), Position::new(1, 6));
+    }
 
     #[test]
     fn unix_epoch_formats_as_expected() {
