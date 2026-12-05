@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.13](https://github.com/Tetsuya81/minimum-viewer/compare/v0.1.12...v0.1.13) - 2026-12-05
+
+### Fixed
+
+- measure filter cursor offset in display columns
+- anchor hidden cursor to filter input; skip when list has no interior
+- park hidden cursor on selected row for keyboard-panning terminals
+
+### Other
+
+- merge to master directly after local test and codex review
+- document CI policy in AGENTS.md
+- run tests only on push to master
+
 ## [0.1.12](https://github.com/Tetsuya81/minimum-viewer/compare/v0.1.11...v0.1.12) - 2026-12-04
 
 ### Fixed
