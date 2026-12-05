@@ -33,6 +33,8 @@ make build        # or: cargo build
 direnv allow
 ```
 
+**CI policy:** CI (`cargo test` on 3 OSes) runs only on push to `master`, not on PRs. Run `make test` locally before opening a PR — that is the pre-merge check.
+
 ---
 
 ## Code Conventions
