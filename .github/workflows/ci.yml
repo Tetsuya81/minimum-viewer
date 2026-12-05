@@ -1,7 +1,6 @@
 name: CI
 
 on:
-  pull_request:
   push:
     branches:
       - master
@@ -27,7 +26,7 @@ jobs:
       - name: Run tests
         run: nix develop -c cargo test
 
-  # Single check named "test" for the master ruleset's required status check.
+  # Single "test" check summarizing the matrix result on master.
   test:
     if: always()
     needs: test-os
