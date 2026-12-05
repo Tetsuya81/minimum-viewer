@@ -312,6 +312,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Option<Position> {
             .borders(Borders::ALL)
             .border_set(symbols::border::ROUNDED)
             .border_style(Style::default().fg(Color::Yellow));
+        let filter_width = u16::try_from(Line::from(filter_line.as_str()).width()).unwrap_or(u16::MAX);
         let filter_para = Paragraph::new(filter_line)
             .block(filter_block)
             .style(Style::default().fg(Color::Yellow));
@@ -319,7 +320,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Option<Position> {
 
         let input = chunks[2];
         if input.width >= 3 && input.height >= 3 {
-            let end_x = (input.x + 2).saturating_add(app.filter_input.chars().count() as u16);
+            let end_x = (input.x + 1).saturating_add(filter_width);
             hidden_cursor_anchor = Some(Position::new(end_x.min(input.right() - 2), input.y + 1));
         }
     } else if app.mode == Mode::Create {
