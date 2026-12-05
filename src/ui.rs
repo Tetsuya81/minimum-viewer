@@ -45,19 +45,24 @@ fn truncate_to_width(s: &str, width: u16) -> String {
 }
 
 /// Screen position of the selected row's first cell inside a bordered list.
-fn selected_row_position(list_area: Rect, selected: usize, offset: usize) -> Position {
+/// None when the bordered list has no interior to point at.
+fn selected_row_position(list_area: Rect, selected: usize, offset: usize) -> Option<Position> {
+    if list_area.width < 3 || list_area.height < 3 {
+        return None;
+    }
     let row = selected.saturating_sub(offset) as u16;
-    let max_y = list_area.bottom().saturating_sub(2).max(list_area.y);
-    Position::new(
-        list_area.x.saturating_add(1),
-        list_area.y.saturating_add(1).saturating_add(row).min(max_y),
-    )
+    let max_y = list_area.bottom() - 2;
+    Some(Position::new(
+        list_area.x + 1,
+        (list_area.y + 1).saturating_add(row).min(max_y),
+    ))
 }
 
 /// Draws the UI. Returns where to park the hidden cursor when no visible cursor
 /// is set: terminals such as Rex on iOS do not shrink the PTY when the software
 /// keyboard appears but pan the view to keep the cursor in sight, so parking it
-/// on the selected row keeps the selection visible instead of the screen bottom.
+/// on the selected row (or the filter input) keeps it visible instead of the
+/// screen bottom.
 pub fn draw(frame: &mut Frame, app: &mut App) -> Option<Position> {
     let area = frame.area();
     let width = area.width;
@@ -219,10 +224,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Option<Position> {
         app.selected_index
     }));
     frame.render_stateful_widget(list, chunks[1], &mut list_state);
-    let hidden_cursor_anchor = (matches!(app.mode, Mode::Browse | Mode::Filter)
-        && !app.show_shell_popup
-        && !app.show_delete_confirm)
-        .then(|| selected_row_position(chunks[1], app.selected_index, list_state.offset()));
+    let mut hidden_cursor_anchor = if app.mode == Mode::Browse {
+        selected_row_position(chunks[1], app.selected_index, list_state.offset())
+    } else {
+        None
+    };
 
     if app.mode == Mode::Command {
         let cand_block = Block::default()
@@ -310,6 +316,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Option<Position> {
             .block(filter_block)
             .style(Style::default().fg(Color::Yellow));
         frame.render_widget(filter_para, chunks[2]);
+
+        let input = chunks[2];
+        if input.width >= 3 && input.height >= 3 {
+            let end_x = (input.x + 2).saturating_add(app.filter_input.chars().count() as u16);
+            hidden_cursor_anchor = Some(Position::new(end_x.min(input.right() - 2), input.y + 1));
+        }
     } else if app.mode == Mode::Create {
         let status = if !app.status_message.is_empty() {
             format!("{}\n\nEnter: create  Esc: cancel", app.status_message)
@@ -424,6 +436,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Option<Position> {
         frame.render_widget(para, popup_area);
     }
 
+    if app.show_shell_popup || app.show_delete_confirm {
+        return None;
+    }
     hidden_cursor_anchor
 }
 
@@ -681,14 +696,20 @@ mod tests {
     #[test]
     fn selected_row_position_accounts_for_border_and_scroll_offset() {
         let list_area = Rect::new(0, 3, 40, 20);
-        assert_eq!(selected_row_position(list_area, 0, 0), Position::new(1, 4));
-        assert_eq!(selected_row_position(list_area, 30, 25), Position::new(1, 9));
+        assert_eq!(selected_row_position(list_area, 0, 0), Some(Position::new(1, 4)));
+        assert_eq!(selected_row_position(list_area, 30, 25), Some(Position::new(1, 9)));
     }
 
     #[test]
     fn selected_row_position_stays_inside_list() {
         let list_area = Rect::new(0, 3, 40, 5);
-        assert_eq!(selected_row_position(list_area, 99, 0), Position::new(1, 6));
+        assert_eq!(selected_row_position(list_area, 99, 0), Some(Position::new(1, 6)));
+    }
+
+    #[test]
+    fn selected_row_position_skips_list_without_interior() {
+        assert_eq!(selected_row_position(Rect::new(0, 0, 1, 10), 0, 0), None);
+        assert_eq!(selected_row_position(Rect::new(0, 0, 10, 2), 0, 0), None);
     }
 
     #[test]
