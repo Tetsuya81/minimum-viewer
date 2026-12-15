@@ -177,6 +177,7 @@ where
     W: Write,
 {
     let is_ssh = is_ssh_session_with_env(&get_env);
+    let is_rex = is_rex_session_with_env(&get_env);
     let has_wayland = has_non_empty_env(&get_env, "WAYLAND_DISPLAY");
     let has_x11 = has_non_empty_env(&get_env, "DISPLAY");
     let in_tmux = has_non_empty_env(&get_env, "TMUX");
@@ -186,7 +187,11 @@ where
     // inherited DISPLAY, wl-copy, ...) writes to the remote machine's
     // clipboard, not the one in front of the user. Go through the terminal
     // first and keep the tools only as a last resort.
-    if is_ssh && terminal_usable {
+    //
+    // Rex (Superlogical) runs panes under its own server, so the user may be
+    // on another Mac even though no SSH variables are set, and pbcopy can land
+    // on a pasteboard the user never sees. Treat it like SSH.
+    if (is_ssh || is_rex) && terminal_usable {
         return copy_via_terminal(text, in_tmux, &mut run_tool, writer);
     }
 
@@ -278,6 +283,14 @@ where
     has_non_empty_env(&get_env, "SSH_CONNECTION")
         || has_non_empty_env(&get_env, "SSH_CLIENT")
         || has_non_empty_env(&get_env, "SSH_TTY")
+}
+
+fn is_rex_session_with_env<F>(get_env: &F) -> bool
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    get_env("TERM_PROGRAM").is_some_and(|v| v == "rex")
+        || has_non_empty_env(get_env, "REX_SERVER")
 }
 
 fn is_dumb_term<F>(get_env: &F) -> bool
@@ -627,6 +640,33 @@ mod tests {
         assert_eq!(result, Ok(CopyMethod::Osc52));
         assert!(called.is_empty());
         assert_eq!(out, b"\x1b]52;c;L3RtcC9mb28=\x07");
+    }
+
+    #[test]
+    fn rex_macos_skips_pbcopy_and_uses_osc52() {
+        for env in [
+            &[("TERM_PROGRAM", "rex"), ("TERM", "xterm-256color")][..],
+            &[("REX_SERVER", "/tmp/rex.sock"), ("TERM", "xterm-256color")][..],
+        ] {
+            let mut called = Vec::new();
+            let mut out = Vec::new();
+
+            let result = copy_to_clipboard_with(
+                "/tmp/foo",
+                TargetOs::MacOs,
+                true,
+                env_from(env),
+                |prog, _, _| {
+                    called.push(prog.to_string());
+                    Ok(())
+                },
+                &mut out,
+            );
+
+            assert_eq!(result, Ok(CopyMethod::Osc52));
+            assert!(called.is_empty());
+            assert_eq!(out, b"\x1b]52;c;L3RtcC9mb28=\x07");
+        }
     }
 
     #[test]
