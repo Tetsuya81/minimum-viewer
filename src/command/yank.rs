@@ -191,14 +191,24 @@ where
     // Rex (Superlogical) runs panes under its own server, so the user may be
     // on another Mac even though no SSH variables are set, and pbcopy can land
     // on a pasteboard the user never sees. Treat it like SSH.
-    if (is_ssh || is_rex) && terminal_usable {
-        return copy_via_terminal(text, in_tmux, &mut run_tool, writer);
-    }
+    let terminal_first = (is_ssh || is_rex) && terminal_usable;
+    let terminal_error = if terminal_first {
+        match copy_via_terminal(text, in_tmux, &mut run_tool, writer) {
+            Ok(method) => return Ok(method),
+            Err(e) => Some(e),
+        }
+    } else {
+        None
+    };
 
     for (program, args) in native_clipboard_tools(os, is_ssh, has_wayland, has_x11) {
         if run_tool(program, args, text).is_ok() {
             return Ok(CopyMethod::Native);
         }
+    }
+
+    if let Some(e) = terminal_error {
+        return Err(e);
     }
 
     if !terminal_usable {
@@ -793,6 +803,80 @@ mod tests {
     }
 
     #[test]
+    fn terminal_first_falls_back_to_native_tool_when_terminal_write_fails() {
+        for (os, env, tool) in [
+            (
+                TargetOs::Other,
+                &[
+                    ("SSH_CONNECTION", "10.0.0.1 12345 10.0.0.2 22"),
+                    ("DISPLAY", "localhost:10.0"),
+                    ("TERM", "xterm-256color"),
+                ][..],
+                "xclip",
+            ),
+            (
+                TargetOs::MacOs,
+                &[("TERM_PROGRAM", "rex"), ("TERM", "xterm-256color")][..],
+                "pbcopy",
+            ),
+        ] {
+            let mut called = Vec::new();
+            let mut err_writer = FlushCountingWriter {
+                buf: Vec::new(),
+                flushes: 0,
+                fail_flush: true,
+            };
+
+            let result = copy_to_clipboard_with(
+                "/tmp/foo",
+                os,
+                true,
+                env_from(env),
+                |prog, _, _| {
+                    called.push(prog.to_string());
+                    if prog == tool {
+                        Ok(())
+                    } else {
+                        Err("clipboard unavailable")
+                    }
+                },
+                &mut err_writer,
+            );
+
+            assert_eq!(result, Ok(CopyMethod::Native));
+            assert_eq!(called, vec![tool.to_string()]);
+        }
+    }
+
+    #[test]
+    fn terminal_first_reports_terminal_error_when_no_native_tool_works() {
+        let mut called = Vec::new();
+        let mut err_writer = FlushCountingWriter {
+            buf: Vec::new(),
+            flushes: 0,
+            fail_flush: true,
+        };
+
+        let result = copy_to_clipboard_with(
+            "/tmp/foo",
+            TargetOs::MacOs,
+            true,
+            env_from(&[
+                ("SSH_CONNECTION", "10.0.0.1 12345 10.0.0.2 22"),
+                ("TERM", "xterm-256color"),
+            ]),
+            |prog, _, _| {
+                called.push(prog.to_string());
+                Err("clipboard unavailable")
+            },
+            &mut err_writer,
+        );
+
+        assert_eq!(result, Err("osc52: write failed"));
+        assert!(called.is_empty());
+    }
+
+    #[test]
     fn ssh_without_terminal_still_tries_remote_clipboard_tool() {
         let mut called = Vec::new();
         let mut out = Vec::new();
@@ -969,7 +1053,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn yank_file_copies_path_and_sets_yanked_message() {
         let base = std::env::temp_dir().join(format!(
@@ -990,15 +1073,20 @@ mod tests {
             .position(|e| e.name == "sample.txt")
             .expect("sample.txt must be present");
 
-        let quit = run(&mut app, &[]);
+        let mut copied = None;
+        let quit = run_with(&mut app, &[], |text| {
+            copied = Some(text.to_string());
+            Ok(CopyMethod::Native)
+        });
 
+        let expected = shell_escape_path(&file);
         assert!(!quit);
-        assert_eq!(app.status_message, format!("yanked: {}", file.display()));
+        assert_eq!(copied.as_deref(), Some(expected.as_str()));
+        assert_eq!(app.status_message, format!("yanked: {}", expected));
 
         let _ = std::fs::remove_dir_all(base);
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn yank_directory_copies_path_and_sets_yanked_message() {
         let base = std::env::temp_dir().join(format!(
@@ -1018,13 +1106,16 @@ mod tests {
             .position(|e| e.name == "mydir")
             .expect("mydir must be present");
 
-        let quit = run(&mut app, &[]);
+        let mut copied = None;
+        let quit = run_with(&mut app, &[], |text| {
+            copied = Some(text.to_string());
+            Ok(CopyMethod::Native)
+        });
 
+        let expected = shell_escape_path(&subdir);
         assert!(!quit);
-        assert_eq!(
-            app.status_message,
-            format!("yanked: {}", subdir.display())
-        );
+        assert_eq!(copied.as_deref(), Some(expected.as_str()));
+        assert_eq!(app.status_message, format!("yanked: {}", expected));
 
         let _ = std::fs::remove_dir_all(base);
     }
