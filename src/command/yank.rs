@@ -10,6 +10,7 @@ use crate::command::path::resolve_path;
 enum CopyMethod {
     Native,
     Osc52,
+    Tmux,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +71,9 @@ where
         }
         Ok(CopyMethod::Osc52) => {
             app.status_message = format!("yanked (osc52): {}", path_str);
+        }
+        Ok(CopyMethod::Tmux) => {
+            app.status_message = format!("yanked (tmux): {}", path_str);
         }
         Err(reason) => {
             app.status_message = format!("yank: {}", reason);
@@ -173,8 +177,29 @@ where
     W: Write,
 {
     let is_ssh = is_ssh_session_with_env(&get_env);
+    let is_rex = is_rex_session_with_env(&get_env);
     let has_wayland = has_non_empty_env(&get_env, "WAYLAND_DISPLAY");
     let has_x11 = has_non_empty_env(&get_env, "DISPLAY");
+    let in_tmux = has_non_empty_env(&get_env, "TMUX");
+    let terminal_usable = is_tty && !is_dumb_term(&get_env);
+
+    // Over SSH, a clipboard tool on this host (xclip with a forwarded or
+    // inherited DISPLAY, wl-copy, ...) writes to the remote machine's
+    // clipboard, not the one in front of the user. Go through the terminal
+    // first and keep the tools only as a last resort.
+    //
+    // Rex (Superlogical) runs panes under its own server, so the user may be
+    // on another Mac even though no SSH variables are set, and pbcopy can land
+    // on a pasteboard the user never sees. Treat it like SSH.
+    let terminal_first = (is_ssh || is_rex) && terminal_usable;
+    let terminal_error = if terminal_first {
+        match copy_via_terminal(text, in_tmux, &mut run_tool, writer) {
+            Ok(method) => return Ok(method),
+            Err(e) => Some(e),
+        }
+    } else {
+        None
+    };
 
     for (program, args) in native_clipboard_tools(os, is_ssh, has_wayland, has_x11) {
         if run_tool(program, args, text).is_ok() {
@@ -182,17 +207,47 @@ where
         }
     }
 
-    if !is_tty || is_dumb_term(&get_env) {
+    if let Some(e) = terminal_error {
+        return Err(e);
+    }
+
+    if !terminal_usable {
         return Err("clipboard unavailable");
     }
 
-    let in_tmux = has_non_empty_env(&get_env, "TMUX");
-    if in_tmux && run_tool("tmux", &["load-buffer", "-w", "-"], text).is_ok() {
+    copy_via_terminal(text, in_tmux, &mut run_tool, writer)
+}
+
+/// Sends `text` to the terminal emulator's clipboard with OSC 52.
+///
+/// Inside tmux both routes are used, because neither can report whether the
+/// outer terminal received the text:
+/// - `tmux load-buffer -w` (tmux 3.2+) forwards OSC 52 only when tmux knows the
+///   outer terminal supports it (the `clipboard` terminal feature, on for
+///   `xterm*` by default), and exits 0 either way.
+/// - A DCS-wrapped OSC 52 reaches the outer terminal only with
+///   `allow-passthrough on`; otherwise tmux drops it silently.
+fn copy_via_terminal<R, W>(
+    text: &str,
+    in_tmux: bool,
+    run_tool: &mut R,
+    writer: &mut W,
+) -> Result<CopyMethod, &'static str>
+where
+    R: FnMut(&str, &[&str], &str) -> Result<(), &'static str>,
+    W: Write,
+{
+    if !in_tmux {
+        write_osc52(writer, text, false)?;
         return Ok(CopyMethod::Osc52);
     }
 
-    write_osc52(writer, text, in_tmux)?;
-    Ok(CopyMethod::Osc52)
+    let loaded = run_tool("tmux", &["load-buffer", "-w", "-"], text).is_ok();
+    let written = write_osc52(writer, text, true);
+    match (loaded, written) {
+        (true, _) | (false, Ok(())) => Ok(CopyMethod::Tmux),
+        (false, Err(e)) => Err(e),
+    }
 }
 
 fn native_clipboard_tools(
@@ -238,6 +293,14 @@ where
     has_non_empty_env(&get_env, "SSH_CONNECTION")
         || has_non_empty_env(&get_env, "SSH_CLIENT")
         || has_non_empty_env(&get_env, "SSH_TTY")
+}
+
+fn is_rex_session_with_env<F>(get_env: &F) -> bool
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    get_env("TERM_PROGRAM").is_some_and(|v| v == "rex")
+        || has_non_empty_env(get_env, "REX_SERVER")
 }
 
 fn is_dumb_term<F>(get_env: &F) -> bool
@@ -590,7 +653,34 @@ mod tests {
     }
 
     #[test]
-    fn tmux_prefers_load_buffer_w_before_osc52_sequence() {
+    fn rex_macos_skips_pbcopy_and_uses_osc52() {
+        for env in [
+            &[("TERM_PROGRAM", "rex"), ("TERM", "xterm-256color")][..],
+            &[("REX_SERVER", "/tmp/rex.sock"), ("TERM", "xterm-256color")][..],
+        ] {
+            let mut called = Vec::new();
+            let mut out = Vec::new();
+
+            let result = copy_to_clipboard_with(
+                "/tmp/foo",
+                TargetOs::MacOs,
+                true,
+                env_from(env),
+                |prog, _, _| {
+                    called.push(prog.to_string());
+                    Ok(())
+                },
+                &mut out,
+            );
+
+            assert_eq!(result, Ok(CopyMethod::Osc52));
+            assert!(called.is_empty());
+            assert_eq!(out, b"\x1b]52;c;L3RtcC9mb28=\x07");
+        }
+    }
+
+    #[test]
+    fn tmux_uses_load_buffer_w_and_dcs_passthrough_together() {
         let mut called = Vec::new();
         let mut out = Vec::new();
 
@@ -618,7 +708,7 @@ mod tests {
             &mut out,
         );
 
-        assert_eq!(result, Ok(CopyMethod::Osc52));
+        assert_eq!(result, Ok(CopyMethod::Tmux));
         assert_eq!(
             called,
             vec![(
@@ -627,7 +717,7 @@ mod tests {
                 "/tmp/foo".to_string(),
             )]
         );
-        assert!(out.is_empty());
+        assert_eq!(out, b"\x1bPtmux;\x1b\x1b]52;c;L3RtcC9mb28=\x07\x1b\\");
     }
 
     #[test]
@@ -651,7 +741,7 @@ mod tests {
             &mut out,
         );
 
-        assert_eq!(result, Ok(CopyMethod::Osc52));
+        assert_eq!(result, Ok(CopyMethod::Tmux));
         assert_eq!(called, vec!["tmux".to_string()]);
         assert_eq!(out, b"\x1bPtmux;\x1b\x1b]52;c;L3RtcC9mb28=\x07\x1b\\");
     }
@@ -683,6 +773,159 @@ mod tests {
         assert_eq!(result, Ok(CopyMethod::Native));
         assert_eq!(called, vec!["pbcopy".to_string()]);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn ssh_with_display_uses_osc52_instead_of_remote_clipboard_tool() {
+        let mut called = Vec::new();
+        let mut out = Vec::new();
+
+        let result = copy_to_clipboard_with(
+            "/tmp/foo",
+            TargetOs::Other,
+            true,
+            env_from(&[
+                ("SSH_CONNECTION", "10.0.0.1 12345 10.0.0.2 22"),
+                ("DISPLAY", "localhost:10.0"),
+                ("WAYLAND_DISPLAY", "wayland-0"),
+                ("TERM", "xterm-256color"),
+            ]),
+            |prog, _, _| {
+                called.push(prog.to_string());
+                Ok(())
+            },
+            &mut out,
+        );
+
+        assert_eq!(result, Ok(CopyMethod::Osc52));
+        assert!(called.is_empty());
+        assert_eq!(out, b"\x1b]52;c;L3RtcC9mb28=\x07");
+    }
+
+    #[test]
+    fn terminal_first_falls_back_to_native_tool_when_terminal_write_fails() {
+        for (os, env, tool) in [
+            (
+                TargetOs::Other,
+                &[
+                    ("SSH_CONNECTION", "10.0.0.1 12345 10.0.0.2 22"),
+                    ("DISPLAY", "localhost:10.0"),
+                    ("TERM", "xterm-256color"),
+                ][..],
+                "xclip",
+            ),
+            (
+                TargetOs::MacOs,
+                &[("TERM_PROGRAM", "rex"), ("TERM", "xterm-256color")][..],
+                "pbcopy",
+            ),
+        ] {
+            let mut called = Vec::new();
+            let mut err_writer = FlushCountingWriter {
+                buf: Vec::new(),
+                flushes: 0,
+                fail_flush: true,
+            };
+
+            let result = copy_to_clipboard_with(
+                "/tmp/foo",
+                os,
+                true,
+                env_from(env),
+                |prog, _, _| {
+                    called.push(prog.to_string());
+                    if prog == tool {
+                        Ok(())
+                    } else {
+                        Err("clipboard unavailable")
+                    }
+                },
+                &mut err_writer,
+            );
+
+            assert_eq!(result, Ok(CopyMethod::Native));
+            assert_eq!(called, vec![tool.to_string()]);
+        }
+    }
+
+    #[test]
+    fn terminal_first_reports_terminal_error_when_no_native_tool_works() {
+        let mut called = Vec::new();
+        let mut err_writer = FlushCountingWriter {
+            buf: Vec::new(),
+            flushes: 0,
+            fail_flush: true,
+        };
+
+        let result = copy_to_clipboard_with(
+            "/tmp/foo",
+            TargetOs::MacOs,
+            true,
+            env_from(&[
+                ("SSH_CONNECTION", "10.0.0.1 12345 10.0.0.2 22"),
+                ("TERM", "xterm-256color"),
+            ]),
+            |prog, _, _| {
+                called.push(prog.to_string());
+                Err("clipboard unavailable")
+            },
+            &mut err_writer,
+        );
+
+        assert_eq!(result, Err("osc52: write failed"));
+        assert!(called.is_empty());
+    }
+
+    #[test]
+    fn ssh_without_terminal_still_tries_remote_clipboard_tool() {
+        let mut called = Vec::new();
+        let mut out = Vec::new();
+
+        let result = copy_to_clipboard_with(
+            "/tmp/foo",
+            TargetOs::Other,
+            false,
+            env_from(&[
+                ("SSH_CONNECTION", "10.0.0.1 12345 10.0.0.2 22"),
+                ("DISPLAY", "localhost:10.0"),
+            ]),
+            |prog, _, _| {
+                called.push(prog.to_string());
+                if prog == "xclip" {
+                    Ok(())
+                } else {
+                    Err("clipboard unavailable")
+                }
+            },
+            &mut out,
+        );
+
+        assert_eq!(result, Ok(CopyMethod::Native));
+        assert_eq!(called, vec!["xclip".to_string()]);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn tmux_reports_error_only_when_both_routes_fail() {
+        let mut err_writer = FlushCountingWriter {
+            buf: Vec::new(),
+            flushes: 0,
+            fail_flush: true,
+        };
+
+        let result = copy_to_clipboard_with(
+            "/tmp/foo",
+            TargetOs::Other,
+            true,
+            env_from(&[
+                ("TMUX", "/tmp/tmux-1000/default,123,0"),
+                ("TERM", "tmux-256color"),
+            ]),
+            |_, _, _| Err("failed to copy"),
+            &mut err_writer,
+        );
+
+        assert_eq!(result, Err("osc52: write failed"));
     }
 
     #[test]
@@ -798,13 +1041,18 @@ mod tests {
             format!("yanked (osc52): {}", expected_escaped)
         );
 
+        assert!(!run_with(&mut app, &[], |_| Ok(CopyMethod::Tmux)));
+        assert_eq!(
+            app.status_message,
+            format!("yanked (tmux): {}", expected_escaped)
+        );
+
         assert!(!run_with(&mut app, &[], |_| Err("clipboard unavailable")));
         assert_eq!(app.status_message, "yank: clipboard unavailable");
 
         let _ = std::fs::remove_dir_all(base);
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn yank_file_copies_path_and_sets_yanked_message() {
         let base = std::env::temp_dir().join(format!(
@@ -825,15 +1073,20 @@ mod tests {
             .position(|e| e.name == "sample.txt")
             .expect("sample.txt must be present");
 
-        let quit = run(&mut app, &[]);
+        let mut copied = None;
+        let quit = run_with(&mut app, &[], |text| {
+            copied = Some(text.to_string());
+            Ok(CopyMethod::Native)
+        });
 
+        let expected = shell_escape_path(&file);
         assert!(!quit);
-        assert_eq!(app.status_message, format!("yanked: {}", file.display()));
+        assert_eq!(copied.as_deref(), Some(expected.as_str()));
+        assert_eq!(app.status_message, format!("yanked: {}", expected));
 
         let _ = std::fs::remove_dir_all(base);
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn yank_directory_copies_path_and_sets_yanked_message() {
         let base = std::env::temp_dir().join(format!(
@@ -853,13 +1106,16 @@ mod tests {
             .position(|e| e.name == "mydir")
             .expect("mydir must be present");
 
-        let quit = run(&mut app, &[]);
+        let mut copied = None;
+        let quit = run_with(&mut app, &[], |text| {
+            copied = Some(text.to_string());
+            Ok(CopyMethod::Native)
+        });
 
+        let expected = shell_escape_path(&subdir);
         assert!(!quit);
-        assert_eq!(
-            app.status_message,
-            format!("yanked: {}", subdir.display())
-        );
+        assert_eq!(copied.as_deref(), Some(expected.as_str()));
+        assert_eq!(app.status_message, format!("yanked: {}", expected));
 
         let _ = std::fs::remove_dir_all(base);
     }

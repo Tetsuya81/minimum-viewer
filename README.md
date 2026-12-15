@@ -62,10 +62,13 @@ make run    # nix develop -c cargo run
   - ファイル削除は即時実行、ディレクトリ削除は確認ポップアップで `y/N`
 - `rename` は `rename <new_name>`。選択中エントリ名を同一ディレクトリ内で変更
 - `yank` は `yank [path]`。選択中エントリ（または指定パス）をクリップボードへコピー
-  - macOS: `pbcopy` を使用
-  - Linux: `wl-copy` / `xclip` / `xsel` / `pbcopy` を順に試みる（`pbcopy` は利用者が用意した macOS 互換コマンド向け）
-  - SSH セッション上でこれらが使えない場合は OSC 52 エスケープシーケンスでローカル端末へ転送
-  - OSC 52 を使うには接続元ターミナルの設定が必要（tmux では `set -g set-clipboard on` 等）
+  - 手元: macOS は `pbcopy`、Linux は `wl-copy` / `xclip` / `xsel` / `pbcopy` を順に試み、どれも使えなければ OSC 52 でターミナルへ送る
+  - SSH 中: リモート側のクリップボードではなく手元に届くよう、最初から OSC 52 でターミナルへ送る（ターミナルが使えないときだけ上のコマンドを試す）
+  - tmux 中で OSC 52 を使うときは、`tmux load-buffer -w` と、パススルーで包んだ OSC 52 の両方を送る
+  - OSC 52 は外側のターミナルが対応している必要がある（Ghostty、kitty、WezTerm など。iTerm2 は設定でクリップボードへの書き込みを許可する。macOS の Terminal.app は非対応）
+  - tmux で届かないときは、`~/.tmux.conf` に次のどちらかを足して tmux を起動し直す
+    - `set -as terminal-features ',<外側のTERM>:clipboard'`（`TERM` が `xterm*` 以外のとき）
+    - `set -g allow-passthrough on`（tmux 3.3 以降）
 
 ### 作成モード（`n`）
 
